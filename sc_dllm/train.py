@@ -53,6 +53,7 @@ def train_sc_dllm(cfg, model_path, data, output, resume=None, stop_step=None, ex
             subblock_size=cfg.get("subblock_size", 8),
             sigma=cfg.get("sigma", 0.2),
             attention_bias=cfg.get("attention_bias", None),
+            torch_dtype=cfg.get("model_dtype", "fp32"),
         )
         model.config.history_conditioning = cfg["history_conditioning"]
         objective = build_sc_dllm_objective(model, cfg)

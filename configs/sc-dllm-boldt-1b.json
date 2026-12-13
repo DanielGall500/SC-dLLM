@@ -10,6 +10,8 @@
   "sigma": 0.2,
   "history_conditioning": "noisy",
   "parallel": "single",
+  "model_dtype": "fp32",
+  "optimizer": "paged_adamw_8bit",
   "gradient_checkpointing": true,
   "global_batch": 64,
   "microbatch": 2,

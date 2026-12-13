@@ -45,7 +45,12 @@ class BaseModelOutputWithPastAndBlockCache(BaseModelOutputWithPast):
     block_past_key_values: Optional[Cache] = None
 
 
-@torch.compile(fullgraph=True, dynamic=False, mode="max-autotune-no-cudagraphs")
+import os
+
+_FLEX_COMPILE_MODE = os.environ.get("SC_DLLM_FLEX_COMPILE_MODE", "default")
+
+
+@torch.compile(fullgraph=True, dynamic=False, mode=_FLEX_COMPILE_MODE)
 def fused_flex_attention(q, k, v, mask=None):
     # BlockMask is a nested object: torch2.6 may still generalize its tensor
     # shapes even with dynamic=False on Q/K/V. All are fixed for this recipe.

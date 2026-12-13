@@ -213,6 +213,23 @@ def load_sc_dllm_tokenizer(path, mask_token="|<MASK>|"):
     return tokenizer
 
 
+def _resolve_torch_dtype(dtype):
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    mapping = {
+        "fp32": torch.float32,
+        "float32": torch.float32,
+        "bf16": torch.bfloat16,
+        "bfloat16": torch.bfloat16,
+        "fp16": torch.float16,
+        "float16": torch.float16,
+    }
+    key = str(dtype).lower()
+    if key not in mapping:
+        raise ValueError(f"Unsupported torch_dtype: {dtype!r}")
+    return mapping[key]
+
+
 def load_sc_dllm_from_ar(
     path,
     *,
@@ -224,6 +241,7 @@ def load_sc_dllm_from_ar(
     subblock_size=8,
     sigma=_BRIDGE_SIGMA,
     attention_bias=None,
+    torch_dtype=torch.float32,
     local_files_only=False,
 ):
     """Initialize SC-dLLM from any Llama- or Qwen2-compatible AR checkpoint."""
@@ -253,10 +271,11 @@ def load_sc_dllm_from_ar(
         subblock_size=int(subblock_size),
         sigma=float(sigma),
     )
+    resolved_dtype = _resolve_torch_dtype(torch_dtype)
     model = SCDLLMModel.from_pretrained(
         str(path),
         config=config,
-        torch_dtype=torch.float32,
+        torch_dtype=resolved_dtype,
         local_files_only=use_local,
     )
     # from_pretrained initializes missing modules after construction.

@@ -84,9 +84,30 @@ def build_sc_dllm_objective(model, cfg):
 def optimizer_for(model, cfg):
     params = list(model.parameters())
     on_cuda = bool(params) and params[0].device.type == "cuda"
-    return torch.optim.AdamW(params, lr=cfg["learning_rate"],
-                             betas=tuple(cfg["betas"]), eps=cfg["eps"],
-                             weight_decay=cfg["weight_decay"], fused=on_cuda)
+    opt_name = str(cfg.get("optimizer", "adamw")).lower()
+    betas = tuple(cfg["betas"])
+    lr = cfg["learning_rate"]
+    eps = cfg["eps"]
+    weight_decay = cfg["weight_decay"]
+
+    if opt_name in ("paged_adamw_8bit", "adamw_8bit", "bnb_adamw_8bit"):
+        try:
+            import bitsandbytes as bnb
+        except ImportError as exc:
+            raise ImportError(
+                f"optimizer={opt_name!r} requires bitsandbytes. Install it with: pip install bitsandbytes"
+            ) from exc
+        opt_cls = bnb.optim.PagedAdamW8bit if opt_name == "paged_adamw_8bit" else bnb.optim.AdamW8bit
+        return opt_cls(params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+
+    if opt_name in ("adamw", "adamw_torch", "adamw_torch_fused"):
+        return torch.optim.AdamW(
+            params, lr=lr, betas=betas, eps=eps, weight_decay=weight_decay, fused=on_cuda
+        )
+
+    raise ValueError(
+        f"Unknown optimizer {opt_name!r}; expected 'adamw', 'adamw_torch', 'paged_adamw_8bit', or 'adamw_8bit'."
+    )
 
 
 def seed_all(seed):
