@@ -8,6 +8,7 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 
 from . import corruption
+from .model import resolve_eos_id, resolve_mask_id
 
 
 _SIGMA = 0.2
@@ -84,11 +85,12 @@ def _bridge_transition(
     t: torch.Tensor,
     t_next: torch.Tensor,
     noise: torch.Tensor,
+    sigma: float = _SIGMA,
 ) -> torch.Tensor:
     """Apply one independent Brownian-bridge transition through corruption."""
 
     return corruption.bridge_transition(
-        z, xhat, t, t_next, noise, sigma=_SIGMA
+        z, xhat, t, t_next, noise, sigma=sigma
     )
 
 
@@ -142,10 +144,12 @@ def sample_sc_dllm_discrete(
     threshold: float = 0.9,
     max_new_tokens: int = 1024,
     seed: int = 2718,
-    mask_id: int = 151665,
-    eos_id: int = 151645,
-    block_size: int = 32,
-    subblock_size: int = 8,
+    mask_id: Optional[int] = None,
+    eos_id: Optional[int] = None,
+    block_size: Optional[int] = None,
+    subblock_size: Optional[int] = None,
+    max_context: int = _MAX_CONTEXT,
+    sigma: Optional[float] = None,
     continuous: bool = True,
     fast_path: bool = False,
     record_commit_stats: bool = False,
@@ -155,6 +159,14 @@ def sample_sc_dllm_discrete(
     Every unknown slot starts as MASK, including block slot zero. The output
     includes generated EOS.
     """
+
+    mask_id = resolve_mask_id(model=model, mask_id=mask_id)
+    eos_id = resolve_eos_id(model=model, eos_id=eos_id)
+    block_size = int(block_size if block_size is not None else getattr(model.config, "bd_size", 32))
+    subblock_size = int(
+        subblock_size if subblock_size is not None else getattr(model.config, "subblock_size", 8)
+    )
+    sigma = float(sigma if sigma is not None else getattr(model.config, "sigma", _SIGMA))
 
     if sampler not in {"SC-dLLM-D", "D0", "D0_policy_noshift"}:
         raise ValueError(f"Unknown SC-dLLM discrete sampler: {sampler}")
@@ -166,8 +178,8 @@ def sample_sc_dllm_discrete(
         raise ValueError("sample only supports a batch of one prompt")
     if prompt_ids.dtype != torch.long:
         raise TypeError("prompt_ids must be a torch.long tensor")
-    if block_size != 32:
-        raise ValueError("the bridge sampler requires block_size=32")
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
     if subblock_size <= 0 or block_size % subblock_size != 0:
         raise ValueError("subblock_size must divide block_size")
     if max_new_tokens < 0:
@@ -182,10 +194,10 @@ def sample_sc_dllm_discrete(
     prompt_len = int(prompt_ids.shape[1])
     if prompt_len < 1:
         raise ValueError("prompt_ids must contain at least one token")
-    if prompt_len > _MAX_CONTEXT:
-        raise ValueError("prompt length exceeds the 2048-token context budget")
+    if prompt_len > max_context:
+        raise ValueError(f"prompt length exceeds the {max_context}-token context budget")
 
-    generation_budget = min(int(max_new_tokens), _MAX_CONTEXT - prompt_len)
+    generation_budget = min(int(max_new_tokens), max_context - prompt_len)
     model.eval()
     generator = _make_generator(device, seed)
     use_continuous = sampler == "S1" and continuous
@@ -443,6 +455,7 @@ def sample_sc_dllm_discrete(
                             old_t,
                             new_t,
                             noise,
+                            sigma=sigma,
                         )
                         state_t[pos] = new_t
                 k += 1

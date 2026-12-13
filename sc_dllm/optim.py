@@ -12,23 +12,24 @@ from torch.nn.parallel import DistributedDataParallel
 from torch.distributed.fsdp import BackwardPrefetch, FullyShardedDataParallel as FSDP, ShardingStrategy
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 
-from .corruption import _eligible_response, prepare_full_bb_plan, prepare_plan
-from .model import SCDLLMTimeConditioner, exact_ce
+from .corruption import _BRIDGE_SIGMA, _DEFAULT_MASK_ID, _eligible_response, prepare_full_bb_plan, prepare_plan
+from .model import SCDLLMTimeConditioner, exact_ce, resolve_mask_id
 from .schedule import learning_rate
 
 
-def make_plan(batch, step, branch):
+def make_plan(batch, step, branch, *, mask_id=_DEFAULT_MASK_ID, block_size=32, sigma=_BRIDGE_SIGMA):
     ids, labels, segments = (batch[name] for name in ("input_ids", "labels", "segment_ids"))
     hybrid = torch.Generator().manual_seed(84242 + step * 1013)
     if branch == "BB_IID":
-        return prepare_full_bb_plan(ids, labels, segments, hybrid)
+        return prepare_full_bb_plan(ids, labels, segments, hybrid, mask_id=mask_id, sigma=sigma)
     if branch != "D":
         raise ValueError(f"Unknown training branch: {branch}")
-    if not _eligible_response(ids, labels, segments, 151665).any():
+    if not _eligible_response(ids, labels, segments, mask_id).any():
         raise ValueError("The packed batch has no training labels")
     base = torch.Generator().manual_seed(42 + step * 1009)
     while True:
-        plan = prepare_plan(ids, labels, segments, "D", base, hybrid)
+        plan = prepare_plan(ids, labels, segments, "D", base, hybrid,
+                            mask_id=mask_id, block_size=block_size, sigma=sigma)
         if plan["count"]:
             return plan
 
@@ -54,14 +55,18 @@ class SCDLLMTrainingObjective(nn.Module):
         self.chunk_size = chunk_size
 
     def forward(self, part):
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        device_type = self.student.device.type
+        with torch.autocast(device_type, dtype=torch.bfloat16, enabled=device_type == "cuda"):
             hidden = self.student.prepared_hidden(part)
             return exact_ce(self.student, hidden, part, self.chunk_size)
 
 
 def build_sc_dllm_objective(model, cfg):
     objective = SCDLLMTrainingObjective(model, cfg["exact_ce_chunk_size"])
-    if cfg["parallel"] == "fsdp":
+    parallel = cfg.get("parallel", "ddp")
+    if parallel == "single":
+        return objective
+    if parallel == "fsdp":
         strategy = ShardingStrategy.FULL_SHARD if dist.get_world_size() > 1 else ShardingStrategy.NO_SHARD
         return FSDP(objective, sharding_strategy=strategy,
                     auto_wrap_policy=partial(transformer_auto_wrap_policy,
@@ -77,36 +82,51 @@ def build_sc_dllm_objective(model, cfg):
 
 
 def optimizer_for(model, cfg):
-    return torch.optim.AdamW(model.parameters(), lr=cfg["learning_rate"],
+    params = list(model.parameters())
+    on_cuda = bool(params) and params[0].device.type == "cuda"
+    return torch.optim.AdamW(params, lr=cfg["learning_rate"],
                              betas=tuple(cfg["betas"]), eps=cfg["eps"],
-                             weight_decay=cfg["weight_decay"], fused=True)
+                             weight_decay=cfg["weight_decay"], fused=on_cuda)
 
 
 def seed_all(seed):
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _unwrap_student(objective):
+    if hasattr(objective, "module"):
+        return objective.module.student
+    return objective.student
 
 
 def update_sc_dllm(objective, optimizer, batch, step, branch, cfg):
     """Accumulate the global loss denominator across all labels and D views."""
-    rank, world = dist.get_rank(), dist.get_world_size()
+    distributed = dist.is_available() and dist.is_initialized()
+    rank, world = (dist.get_rank(), dist.get_world_size()) if distributed else (0, 1)
     objective.train()
-    plan = make_plan(batch, step, branch)
+    student = _unwrap_student(objective)
+    mask_id = resolve_mask_id(model=student, mask_id=cfg.get("mask_token_id"))
+    block_size = int(cfg.get("block_size", getattr(student.config, "bd_size", 32)))
+    sigma = float(cfg.get("sigma", getattr(student.config, "sigma", _BRIDGE_SIGMA)))
+    plan = make_plan(batch, step, branch, mask_id=mask_id, block_size=block_size, sigma=sigma)
     denominator = int(plan["count"])
     if not denominator:
         raise ValueError("The packed batch has no training labels")
     parts = list(microplans(plan, len(batch["input_ids"]), cfg["microbatch"], branch))[rank::world]
     optimizer.zero_grad(set_to_none=True)
     sharded = isinstance(objective, FSDP)
+    is_ddp = isinstance(objective, DistributedDataParallel)
     rate = learning_rate(cfg, step)
     for group in optimizer.param_groups:
         group["lr"] = rate
     keys = ("hard_ce_sum", "soft_ce_sum", "hard_count", "soft_count", "count")
     totals = dict.fromkeys(keys, 0)
     for index, part in enumerate(parts):
-        sync = objective.no_sync() if not sharded and index < len(parts) - 1 else nullcontext()
+        sync = objective.no_sync() if is_ddp and index < len(parts) - 1 else nullcontext()
         with sync:
             loss_sum, metrics = objective(part)
             (world * loss_sum / denominator).backward()
@@ -118,14 +138,15 @@ def update_sc_dllm(objective, optimizer, batch, step, branch, cfg):
         if not torch.isfinite(grad):
             raise FloatingPointError(f"Nonfinite gradient at update {step}")
     else:
-        grad = torch.nn.utils.clip_grad_norm_(objective.module.student.parameters(),
+        grad = torch.nn.utils.clip_grad_norm_(student.parameters(),
                                               cfg["max_grad_norm"], error_if_nonfinite=True)
     optimizer.step()
     if sharded:
         optimizer.zero_grad(set_to_none=True)
-    reduced = torch.tensor(list(totals.values()), dtype=torch.float64, device=grad.device)
-    dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
-    totals = dict(zip(keys, reduced.cpu().tolist()))
+    if distributed:
+        reduced = torch.tensor(list(totals.values()), dtype=torch.float64, device=grad.device)
+        dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+        totals = dict(zip(keys, reduced.cpu().tolist()))
     for key in ("hard_count", "soft_count", "count"):
         totals[key] = int(totals[key])
     return dict(step=step, branch=branch, **totals,

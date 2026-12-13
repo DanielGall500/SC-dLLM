@@ -4,7 +4,8 @@ import time
 
 import torch
 
-from .corruption import bridge_transition, gamma_to_time
+from .corruption import _BRIDGE_SIGMA, bridge_transition, gamma_to_time
+from .model import resolve_eos_id, resolve_mask_id
 from .sampling_discrete import (_call_forward, _embedding_expectation, _make_generator,
                               _output_value, _sample_candidates, _sync)
 from .sampling_block import joint_clock
@@ -13,19 +14,24 @@ from .sampling_block import joint_clock
 MASK, EOS = 151665, 151645
 
 
-def initial_block(weight, prompt, start, end):
+def initial_block(weight, prompt, start, end, *, mask_id=MASK, eos_id=EOS,
+                  block_size=32, subblock_size=8, sigma=_BRIDGE_SIGMA):
     known = max(0, prompt.shape[1] - start)
-    tokens = torch.full((32,), MASK, device=weight.device, dtype=torch.long)
+    tokens = torch.full((block_size,), mask_id, device=weight.device, dtype=torch.long)
     tokens[:known] = prompt[0, start:start + known]
-    committed = torch.arange(32, device=weight.device) < known
+    committed = torch.arange(block_size, device=weight.device) < known
     return dict(tokens=tokens, committed=committed, z=weight[tokens].float().clone(),
                 progress=committed.float(), known=known, end=end, block_start=start,
                 sub_start=0, node=0, eos_pos=None,
-                clock=joint_clock(end - known, K=32, device=weight.device))
+                mask_id=int(mask_id), eos_id=int(eos_id),
+                block_size=int(block_size), subblock_size=int(subblock_size),
+                sigma=float(sigma),
+                clock=joint_clock(end - known, K=32, device=weight.device,
+                                  sigma=sigma, max_slots=block_size))
 
 
 def remaining_positions(s):
-    left, right = max(s['known'], s['sub_start']), min(s['end'], s['sub_start'] + 8)
+    left, right = max(s['known'], s['sub_start']), min(s['end'], s['sub_start'] + s['subblock_size'])
     if left >= right:
         return torch.empty(0, device=s['z'].device, dtype=torch.long)
     positions = torch.arange(left, right, device=s['z'].device)
@@ -53,20 +59,24 @@ def risk_select(q, candidates, remaining, m):
 
 def posterior(model, s, cache, positions=None):
     output = _call_forward(model, inputs_embeds=s['z'][None], progress=s['progress'][None],
-                           past_key_values=cache, update_past_key_values=False, block_size=32)
+                           past_key_values=cache, update_past_key_values=False, block_size=s['block_size'])
     logits = _output_value(output, 'logits', 0)[0]
     positions = remaining_positions(s) if positions is None else positions
-    q, candidates, _ = _sample_candidates(logits[positions], positions, threshold=1., mask_id=MASK)
+    q, candidates, _ = _sample_candidates(logits[positions], positions, threshold=1., mask_id=s['mask_id'])
     return q, candidates, positions
 
 
 def commit_from_posterior(s, weight, q, candidates, positions, selected, generator,
                           keep_trace=True, update_bridge=True, switch_after=None):
     """Use this very same pre-commit q to advance unresolved peers by commit count."""
+    mask_id = s['mask_id']
+    eos_id = s['eos_id']
+    block_size = s['block_size']
+    sigma = s['sigma']
     selected = selected.sort().values
     chosen_rows = torch.searchsorted(positions, selected)
     chosen_tokens = candidates[chosen_rows]
-    eos_positions = selected[chosen_tokens == EOS]
+    eos_positions = selected[chosen_tokens == eos_id]
     if len(eos_positions):
         proposed_eos = int(eos_positions[0])
         s['eos_pos'] = min(s['eos_pos'], proposed_eos) if s['eos_pos'] is not None else proposed_eos
@@ -79,9 +89,9 @@ def commit_from_posterior(s, weight, q, candidates, positions, selected, generat
     s['z'][selected] = weight[chosen_tokens].float()
     s['progress'][selected] = 1.
     if s['eos_pos'] is not None:
-        tail = (torch.arange(32, device=weight.device) > s['eos_pos']) & ~s['committed']
-        s['tokens'][tail] = MASK
-        s['z'][tail] = weight[MASK].float()
+        tail = (torch.arange(block_size, device=weight.device) > s['eos_pos']) & ~s['committed']
+        s['tokens'][tail] = mask_id
+        s['z'][tail] = weight[mask_id].float()
         s['progress'][tail] = 0.
     unresolved = remaining_positions(s)
     old_node = s['node']
@@ -90,8 +100,8 @@ def commit_from_posterior(s, weight, q, candidates, positions, selected, generat
                     and not s.get('discrete_finish', False))
     if switched:
         # The fixed EarlySoft variant skips bridge/noise draws that would be discarded.
-        s['tokens'][unresolved] = MASK
-        s['z'][unresolved] = weight[MASK].float()
+        s['tokens'][unresolved] = mask_id
+        s['z'][unresolved] = weight[mask_id].float()
         s['progress'][unresolved] = 0.
         s['discrete_finish'] = True
     elif len(unresolved) and update_bridge:
@@ -101,7 +111,7 @@ def commit_from_posterior(s, weight, q, candidates, positions, selected, generat
         noise = torch.randn((len(unresolved), weight.shape[1]), device=weight.device,
                             dtype=torch.float32, generator=generator)
         s['z'][unresolved] = bridge_transition(s['z'][unresolved], xhat,
-                                              s['progress'][unresolved], next_t, noise)
+                                              s['progress'][unresolved], next_t, noise, sigma=sigma)
         s['progress'][unresolved] = next_t
     if not keep_trace:
         return dict(selected_count=len(selected), switched=switched)
@@ -122,7 +132,7 @@ def finish_local_block(model, s, cache, generator, m=2,
     aggregate = dict(commits=0, fallback=0, selections=0, risk_sum=0., rank2_sum=0., rank2_count=0,
                      rank3_sum=0., rank3_count=0, multi_commit_calls=0, commit_sizes=[],
                      early_switches=0, soft_calls=0, interior_calls=0, discrete_finish_calls=0)
-    for sub_start in range(s['sub_start'], 32, 8):
+    for sub_start in range(s['sub_start'], s['block_size'], s['subblock_size']):
         if sub_start != s['sub_start']:
             s['sub_start'], s['node'] = sub_start, 0
         s['discrete_finish'] = False
@@ -185,14 +195,22 @@ def finish_local_block(model, s, cache, generator, m=2,
 def sample_sc_dllm_tau(model, prompt_ids, *, m=2, seed=2718, max_new_tokens=1024, trace=False,
                  max_blocks=None, release_threshold=None,
                  fast_path=False, early_finish=False, return_rng=False, trace_max_blocks=2,
-                 trace_predictions=False):
+                 trace_predictions=False, mask_id=None, eos_id=None,
+                 block_size=None, subblock_size=None, max_context=2048, sigma=None):
+    mask_id = resolve_mask_id(model=model, mask_id=mask_id)
+    eos_id = resolve_eos_id(model=model, eos_id=eos_id)
+    block_size = int(block_size if block_size is not None else getattr(model.config, "bd_size", 32))
+    subblock_size = int(
+        subblock_size if subblock_size is not None else getattr(model.config, "subblock_size", 8)
+    )
+    sigma = float(sigma if sigma is not None else getattr(model.config, "sigma", _BRIDGE_SIGMA))
     model.eval()
     weight = model.get_input_embeddings().weight
     prompt = prompt_ids.to(weight.device)
     P = prompt.shape[1]
-    budget = min(max_new_tokens, 2048 - P)
+    budget = min(max_new_tokens, max_context - P)
     target_end = P + budget
-    start = P // 32 * 32
+    start = P // block_size * block_size
     counts = dict(prefill=0, denoise=0, flush_boundary=0, total=0)
     generator = _make_generator(weight.device, seed)
     generated, blocks, cache = [], [], None
@@ -200,11 +218,14 @@ def sample_sc_dllm_tau(model, prompt_ids, *, m=2, seed=2718, max_new_tokens=1024
     _sync(weight.device)
     begin = time.perf_counter()
     if budget and start:
-        output = _call_forward(model, input_ids=prompt[:, :start], update_past_key_values=True, block_size=32)
+        output = _call_forward(model, input_ids=prompt[:, :start], update_past_key_values=True,
+                               block_size=block_size)
         cache = _output_value(output, 'past_key_values', 1)
         counts['prefill'] += 1
     while start < target_end and budget:
-        s = initial_block(weight, prompt, start, min(32, target_end - start))
+        s = initial_block(weight, prompt, start, min(block_size, target_end - start),
+                          mask_id=mask_id, eos_id=eos_id,
+                          block_size=block_size, subblock_size=subblock_size, sigma=sigma)
         keep_trace = trace and (trace_max_blocks is None or len(blocks) < trace_max_blocks)
         result = finish_local_block(model, s, cache, generator, m=m,
                                     keep_trace=keep_trace,
@@ -220,20 +241,21 @@ def sample_sc_dllm_tau(model, prompt_ids, *, m=2, seed=2718, max_new_tokens=1024
         if s['eos_pos'] is not None:
             stop_reason = 'eos'
             break
-        if start + 32 >= target_end or (max_blocks is not None and len(blocks) >= max_blocks):
+        if start + block_size >= target_end or (max_blocks is not None and len(blocks) >= max_blocks):
             break
         output = _call_forward(model, input_ids=s['tokens'][None], past_key_values=cache,
-                               update_past_key_values=True, block_size=32)
+                               update_past_key_values=True, block_size=block_size)
         cache = _output_value(output, 'past_key_values', 1)
         counts['flush_boundary'] += 1
-        start += 32
+        start += block_size
     _sync(weight.device)
     elapsed = time.perf_counter() - begin
     counts['total'] = sum(v for k, v in counts.items() if k != 'total')
     sampler = (f'SC-dLLM-RB{m}' if release_threshold is None
                else f'SC-dLLM-Tau{float(release_threshold)}')
     result = dict(sampler=sampler, generated_ids=generated, stop_reason=stop_reason, blocks=blocks,
-                  counts=counts, elapsed_seconds=elapsed, tokens_per_second=len(generated) / elapsed)
+                  counts=counts, elapsed_seconds=elapsed,
+                  tokens_per_second=len(generated) / elapsed if elapsed else 0.0)
     if return_rng:
         result['final_rng'] = generator.get_state().cpu()
     return result

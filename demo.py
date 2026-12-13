@@ -10,7 +10,7 @@ import torch
 
 from sc_dllm.checkpoint import load_sc_dllm_for_inference
 from sc_dllm.generate import generate_sc_dllm
-from sc_dllm.model import load_sc_dllm_tokenizer
+from sc_dllm.model import load_sc_dllm_tokenizer, resolve_eos_id, resolve_mask_id
 from sc_dllm.tau import EOS, MASK
 
 
@@ -32,7 +32,9 @@ def parse_args():
     )
     parser.add_argument("--checkpoint", required=True, type=Path)
     parser.add_argument("--tokenizer")
-    parser.add_argument("--qwen", help="Local Qwen backbone for legacy dense checkpoints")
+    parser.add_argument("--model", "--qwen", dest="qwen", help="Base AR model for legacy dense checkpoints")
+    parser.add_argument("--mask-token", default="|<MASK>|")
+    parser.add_argument("--raw-prompt", action="store_true")
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--prompt", default=None)
     parser.add_argument("--gsm8k-index", type=int, default=1)
@@ -56,8 +58,8 @@ def load_prompt(args):
         return DEFAULT_PROMPT
 
 
-def tokenize_prompt(tokenizer, prompt):
-    if hasattr(tokenizer, "apply_chat_template"):
+def tokenize_prompt(tokenizer, prompt, raw_prompt=False):
+    if not raw_prompt and getattr(tokenizer, "chat_template", None):
         return tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],
             add_generation_prompt=True,
@@ -106,7 +108,9 @@ def collect_token_labels(tokenizer, demo_trace):
     }
 
 
-def enrich_demo_trace_for_render(tokenizer, prompt_length, result, threshold):
+def enrich_demo_trace_for_render(
+    tokenizer, prompt_length, result, threshold, *, mask_id=MASK, eos_id=EOS, block_length=32, subblock_size=8
+):
     generated_ids = result["generated_ids"]
     initial_frame = {
         "state_mode": "before_first_step",
@@ -124,7 +128,7 @@ def enrich_demo_trace_for_render(tokenizer, prompt_length, result, threshold):
         block_start = block["block_start"]
         start = max(block_start, prompt_length)
         prefix = generated_ids[:start - prompt_length]
-        committed = [MASK] * (block["block_end"] - start)
+        committed = [mask_id] * (block["block_end"] - start)
         blocks.append(dict(block_id=block_id, block_start=block_start, steps=block["denoise"]))
         if block_id == 1:
             initial_frame.update(visible_generated_ids=committed.copy(), block_end=block["block_end"])
@@ -147,7 +151,7 @@ def enrich_demo_trace_for_render(tokenizer, prompt_length, result, threshold):
             length = len(visible) if eos_pos is None else block_start + eos_pos + 1 - start
             visible_ids = prefix + visible[:length]
             preview_text = tokenizer.decode(
-                [token_id for token_id in visible_ids if token_id != MASK],
+                [token_id for token_id in visible_ids if token_id != mask_id],
                 skip_special_tokens=True,
                 clean_up_tokenization_spaces=False,
             )
@@ -155,7 +159,7 @@ def enrich_demo_trace_for_render(tokenizer, prompt_length, result, threshold):
                 "state_mode": "after_step",
                 "block_id": block_id,
                 "step_id": step_id,
-                "subblock_id": step["subblock_start"] // 8 + 1,
+                "subblock_id": step["subblock_start"] // subblock_size + 1,
                 "current_block_absolute_start": start,
                 "block_end": start + length,
                 "visible_generated_ids": visible_ids,
@@ -166,8 +170,8 @@ def enrich_demo_trace_for_render(tokenizer, prompt_length, result, threshold):
             })
 
     frames.append({"state_mode": "final", "stop_reason": result["stop_reason"]})
-    return dict(prompt_length=prompt_length, block_length=32, threshold=threshold,
-                frames=frames, blocks=blocks, mask_id=MASK, eos_id=EOS,
+    return dict(prompt_length=prompt_length, block_length=block_length, threshold=threshold,
+                frames=frames, blocks=blocks, mask_id=mask_id, eos_id=eos_id,
                 generated_token_ids=generated_ids)
 
 
@@ -1088,16 +1092,24 @@ def main():
     args = parse_args()
     prompt = load_prompt(args)
 
-    default_tokenizer = "Efficient-Large-Model/Fast_dLLM_v2_7B"
-    tokenizer = load_sc_dllm_tokenizer(args.tokenizer or default_tokenizer)
-    input_ids = tokenize_prompt(tokenizer, prompt)
+    default_tokenizer = str(args.checkpoint) if args.checkpoint.is_dir() else "Efficient-Large-Model/Fast_dLLM_v2_7B"
+    tokenizer = load_sc_dllm_tokenizer(args.tokenizer or default_tokenizer, mask_token=args.mask_token)
+    input_ids = tokenize_prompt(tokenizer, prompt, raw_prompt=args.raw_prompt)
     model = load_sc_dllm_for_inference(args.checkpoint, device=args.device, qwen=args.qwen)
+    mask_id = resolve_mask_id(model=model, tokenizer=tokenizer, mask_token=args.mask_token)
+    eos_id = resolve_eos_id(model=model, tokenizer=tokenizer)
+    block_length = int(getattr(model.config, "bd_size", 32))
+    subblock_size = int(getattr(model.config, "subblock_size", 8))
     result = generate_sc_dllm(
         model, input_ids, threshold=args.threshold, seed=args.seed,
         max_new_tokens=args.gen_length, trace=True, trace_max_blocks=None, trace_predictions=True,
+        mask_id=mask_id, eos_id=eos_id, block_size=block_length, subblock_size=subblock_size,
     )
     nfe = result["counts"]["total"]
-    demo_trace = enrich_demo_trace_for_render(tokenizer, input_ids.shape[1], result, args.threshold)
+    demo_trace = enrich_demo_trace_for_render(
+        tokenizer, input_ids.shape[1], result, args.threshold,
+        mask_id=mask_id, eos_id=eos_id, block_length=block_length, subblock_size=subblock_size,
+    )
     default_output = Path("outputs/sc-dllm-demo.html")
     generated_answer = tokenizer.decode(
         demo_trace["generated_token_ids"],

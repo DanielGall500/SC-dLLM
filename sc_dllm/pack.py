@@ -6,23 +6,42 @@ from pathlib import Path
 import numpy as np
 
 
-LAYOUT = {"input_ids": (np.int32, 151665), "labels": (np.int32, -100),
-          "segment_ids": (np.int16, -1), "nonpad": (np.bool_, False)}
+def _layout(mask_id: int):
+    return {
+        "input_ids": (np.int32, int(mask_id)),
+        "labels": (np.int32, -100),
+        "segment_ids": (np.int16, -1),
+        "nonpad": (np.bool_, False),
+    }
 
 
-def pack_sc_dllm_records(records, output, rows):
+LAYOUT = _layout(151665)
+
+
+def pack_sc_dllm_records(
+    records,
+    output,
+    rows,
+    *,
+    mask_id: int = 151665,
+    seq_len: int = 2048,
+    block_size: int = 32,
+):
     """Keep examples whole and preserve their token IDs and loss masks."""
     if rows < 1:
         raise ValueError("Pack at least one row")
+    if seq_len % block_size != 0:
+        raise ValueError(f"seq_len ({seq_len}) must be divisible by block_size ({block_size})")
+    layout = _layout(mask_id)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     arrays = {name: np.lib.format.open_memmap(output / f"{name}.npy", mode="w+",
-                                             dtype=dtype, shape=(rows, 2048))
-              for name, (dtype, _) in LAYOUT.items()}
-    buffers = {name: np.full(2048, fill, dtype=dtype) for name, (dtype, fill) in LAYOUT.items()}
+                                             dtype=dtype, shape=(rows, seq_len))
+              for name, (dtype, _) in layout.items()}
+    buffers = {name: np.full(seq_len, fill, dtype=dtype) for name, (dtype, fill) in layout.items()}
 
     def finish_row(index):
-        for name, (_, fill) in LAYOUT.items():
+        for name, (_, fill) in layout.items():
             arrays[name][index] = buffers[name]
             buffers[name].fill(fill)
 
@@ -30,10 +49,10 @@ def pack_sc_dllm_records(records, output, rows):
     for record in records:
         ids = np.asarray(record["input_ids"], dtype=np.int32)
         mask = np.asarray(record["loss_mask"], dtype=np.bool_)
-        if not 0 < len(ids) <= 2048:
-            raise ValueError("An example must fit in one packed row")
-        padded = (len(ids) + 31) // 32 * 32
-        if start + padded > 2048:
+        if not 0 < len(ids) <= seq_len:
+            raise ValueError(f"An example must fit in one packed row (len={len(ids)}, seq_len={seq_len})")
+        padded = ((len(ids) + block_size - 1) // block_size) * block_size
+        if start + padded > seq_len:
             finish_row(row)
             row += 1
             if row == rows:
@@ -60,11 +79,32 @@ def main():
     parser.add_argument("--revision")
     parser.add_argument("--rows", type=int, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--mask-id", type=int, default=None)
+    parser.add_argument("--tokenizer", default=None, help="Optional tokenizer to resolve mask token ID")
+    parser.add_argument("--mask-token", default="|<MASK>|")
+    parser.add_argument("--seq-len", type=int, default=2048)
+    parser.add_argument("--block-size", type=int, default=32)
     args = parser.parse_args()
     from datasets import load_dataset
 
+    mask_id = args.mask_id
+    if mask_id is None:
+        if args.tokenizer is not None:
+            from .model import load_sc_dllm_tokenizer, resolve_mask_id
+            tok = load_sc_dllm_tokenizer(args.tokenizer, mask_token=args.mask_token)
+            mask_id = resolve_mask_id(tokenizer=tok, mask_token=args.mask_token)
+        else:
+            mask_id = 151665
+
     records = load_dataset(args.dataset, split="train", revision=args.revision, streaming=True)
-    pack_sc_dllm_records(records.select_columns(["input_ids", "loss_mask"]), args.output, args.rows)
+    pack_sc_dllm_records(
+        records.select_columns(["input_ids", "loss_mask"]),
+        args.output,
+        args.rows,
+        mask_id=mask_id,
+        seq_len=args.seq_len,
+        block_size=args.block_size,
+    )
 
 
 if __name__ == "__main__":

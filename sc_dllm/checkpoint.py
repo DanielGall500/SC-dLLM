@@ -15,7 +15,7 @@ from torch.distributed.fsdp import (FullyShardedDataParallel as FSDP,
                                     StateDictType)
 from transformers.modeling_utils import no_init_weights
 
-from .model import SCDLLMConfig, SCDLLMModel, load_sc_dllm_from_qwen
+from .model import SCDLLMConfig, SCDLLMModel, load_sc_dllm_from_ar, load_sc_dllm_from_qwen
 
 
 def read(path):
@@ -169,6 +169,20 @@ def _load_legacy_inference_model(path, device, qwen):
             model.tie_weights()
         model.to(device)
     return model
+
+
+def export_hf_checkpoint(path, model, tokenizer=None, dtype=torch.bfloat16):
+    """Export an SC-dLLM model (and optional tokenizer) as a HuggingFace safetensors directory."""
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
+    state_dict = {
+        key: value.detach().to(device="cpu", dtype=dtype if value.is_floating_point() else value.dtype)
+        for key, value in model.state_dict().items()
+    }
+    model.save_pretrained(path, state_dict=state_dict, safe_serialization=True)
+    if tokenizer is not None:
+        tokenizer.save_pretrained(path)
+    return path
 
 
 def load_sc_dllm_for_inference(path, device="cuda", qwen=None):

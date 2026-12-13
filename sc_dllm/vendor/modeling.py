@@ -179,14 +179,15 @@ class Fast_dLLM_QwenAttention(nn.Module):
         super().__init__()
         self.config = config
         self.layer_idx = layer_idx
-        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
+        self.head_dim = getattr(config, "head_dim", None) or (config.hidden_size // config.num_attention_heads)
         self.num_key_value_groups = config.num_attention_heads // config.num_key_value_heads
         self.scaling = self.head_dim**-0.5
         self.attention_dropout = config.attention_dropout
+        self.attention_bias = getattr(config, "attention_bias", True)
         self.is_causal = True
-        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=True)
-        self.k_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=True)
-        self.v_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=True)
+        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim, bias=self.attention_bias)
+        self.k_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=self.attention_bias)
+        self.v_proj = nn.Linear(config.hidden_size, config.num_key_value_heads * self.head_dim, bias=self.attention_bias)
         self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size, bias=False)
         self.sliding_window = config.sliding_window if config.layer_types[layer_idx] == "sliding_attention" else None
 
@@ -248,7 +249,21 @@ class Fast_dLLM_QwenAttention(nn.Module):
                 value_states = torch.cat((past_key_value[self.layer_idx][1], value_states), dim=-2)
 
         if self.training:
-            attn_output = fused_flex_attention(query_states, key_states, value_states, mask=attention_mask)
+            if query_states.device.type == "cuda":
+                attn_output = fused_flex_attention(query_states, key_states, value_states, mask=attention_mask)
+            else:
+                # Non-CUDA fallback (e.g. CPU unit tests): evaluate BlockMask or dense mask via SDPA.
+                q_len = query_states.shape[-2]
+                kv_len = key_states.shape[-2]
+                if attention_mask is not None and not isinstance(attention_mask, torch.Tensor):
+                    dense_mask = attention_mask.to_dense() if hasattr(attention_mask, "to_dense") else None
+                else:
+                    dense_mask = attention_mask
+                k_rep = repeat_kv(key_states, self.num_key_value_groups)
+                v_rep = repeat_kv(value_states, self.num_key_value_groups)
+                attn_output = F.scaled_dot_product_attention(
+                    query_states, k_rep, v_rep, attn_mask=dense_mask, is_causal=False, scale=self.scaling
+                )
             attn_output = attn_output.transpose(1, 2).contiguous()
         else:
             attention_interface = ALL_ATTENTION_FUNCTIONS["sdpa"]
@@ -481,7 +496,7 @@ class Fast_dLLM_QwenModel(Fast_dLLM_QwenPreTrainedModel):
         # FP32 master embeddings must enter the BF16 forward in BF16 too;
         # otherwise FP32 RoPE cos/sin upcasts Q/K while V stays BF16.
         if torch.is_autocast_enabled():
-            inputs_embeds = inputs_embeds.to(torch.get_autocast_dtype("cuda"))
+            inputs_embeds = inputs_embeds.to(torch.get_autocast_dtype(inputs_embeds.device.type))
 
         if use_cache and past_key_values is None:
             past_key_values = DynamicCache()

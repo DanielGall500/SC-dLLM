@@ -45,7 +45,12 @@ class Fast_dLLM_QwenConfig(PretrainedConfig):
         max_window_layers=28,
         layer_types=None,
         attention_dropout=0.0,
+        attention_bias=True,
+        head_dim=None,
         bd_size=32,
+        subblock_size=8,
+        sigma=0.2,
+        mask_token_id=None,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -54,6 +59,7 @@ class Fast_dLLM_QwenConfig(PretrainedConfig):
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers
         self.num_attention_heads = num_attention_heads
+        self.head_dim = head_dim if head_dim is not None else hidden_size // num_attention_heads
         self.use_sliding_window = use_sliding_window
         self.sliding_window = sliding_window if self.use_sliding_window else None
         self.max_window_layers = max_window_layers
@@ -70,7 +76,11 @@ class Fast_dLLM_QwenConfig(PretrainedConfig):
         self.rope_theta = rope_theta
         self.rope_scaling = rope_scaling
         self.attention_dropout = attention_dropout
+        self.attention_bias = attention_bias
         self.bd_size = bd_size
+        self.subblock_size = subblock_size
+        self.sigma = sigma
+        self.mask_token_id = mask_token_id
         # BC: if there is a 'type' field, move it to 'rope_type'.
         if self.rope_scaling is not None and "type" in self.rope_scaling:
             self.rope_scaling["rope_type"] = self.rope_scaling["type"]

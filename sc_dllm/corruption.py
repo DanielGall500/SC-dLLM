@@ -89,9 +89,11 @@ def _physical_block_mask(
 ) -> torch.Tensor:
     """Draw the shared A mask in the official flattened block order."""
 
-    blocks = batch * length // 32
+    if length % block_size != 0:
+        raise ValueError(f"Sequence length {length} must be divisible by block_size {block_size}")
+    blocks = batch * length // block_size
     p = _MIN_BLOCK_MASK_PROB + (1.0 - _MIN_BLOCK_MASK_PROB) * _rand((blocks,), generator)
-    slots = _rand((blocks, 32), generator)
+    slots = _rand((blocks, block_size), generator)
     return (slots < p[:, None]).reshape(batch, length)
 
 
@@ -171,6 +173,7 @@ def prepare_plan(
     hybrid_generator: torch.Generator,
     mask_id: int = _DEFAULT_MASK_ID,
     block_size: int = 32,
+    sigma: float = _BRIDGE_SIGMA,
 ) -> Dict[str, Any]:
     """Prepare a CPU corruption plan for the discrete (D) or hybrid (C) arm.
 
@@ -247,7 +250,7 @@ def prepare_plan(
         if soft_positions.numel() > 0:
             gamma_u = _rand((soft_positions.shape[0],), hybrid_generator)
             gamma = -10.0 + 16.0 * gamma_u
-            t = gamma_to_time(gamma, sigma=_BRIDGE_SIGMA).to(torch.float32)
+            t = gamma_to_time(gamma, sigma=sigma).to(torch.float32)
             progress[soft_positions[:, 0], soft_positions[:, 1]] = t
         progress[selected & ~soft] = 0.0
 
@@ -265,23 +268,32 @@ def prepare_plan(
 
     prediction_mask = plan["prediction_mask"]
     soft_mask = plan["soft_mask"]
+    plan["sigma"] = float(sigma)
     plan["count"] = int(prediction_mask.sum().item())
     plan["hard_count"] = int((prediction_mask & ~soft_mask).sum().item())
     plan["soft_count"] = int((prediction_mask & soft_mask).sum().item())
     return plan
 
 
-def prepare_full_bb_plan(input_ids, labels, segment_ids, generator, mask_id=_DEFAULT_MASK_ID):
+def prepare_full_bb_plan(
+    input_ids,
+    labels,
+    segment_ids,
+    generator,
+    mask_id=_DEFAULT_MASK_ID,
+    sigma=_BRIDGE_SIGMA,
+):
     """One iid interior-time view over every eligible response; no base mask draw."""
     input_ids, labels, segment_ids, _, _ = _copy_plan_inputs(input_ids, labels, segment_ids)
     eligible = _eligible_response(input_ids, labels, segment_ids, mask_id)
     count = int(eligible.sum())
     progress = (input_ids != mask_id).float()
     noise_seed = _randint_seed(generator)
-    progress[eligible] = gamma_to_time(-10.0 + 16.0 * _rand((count,), generator)).float()
+    progress[eligible] = gamma_to_time(-10.0 + 16.0 * _rand((count,), generator), sigma=sigma).float()
     plan = _expand_plan_views(input_ids, labels, segment_ids, eligible[None], eligible[None],
                               progress[None], mask_id, "BB")
     plan.update(noise_seed=torch.tensor(noise_seed, dtype=torch.int64),
+                sigma=float(sigma),
                 count=count, hard_count=0, soft_count=count)
     return plan
 
@@ -498,7 +510,7 @@ def corrupt_embeddings(
             clean_embeddings,
             progress,
             noise,
-            sigma=_BRIDGE_SIGMA,
+            sigma=float(plan.get("sigma", _BRIDGE_SIGMA)),
         )
         noisy_embeddings = torch.where(interior.unsqueeze(-1), bridge, noisy_embeddings)
 

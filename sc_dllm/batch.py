@@ -96,9 +96,14 @@ def forward_key(event):
 
 @torch.no_grad()
 def generate_sc_dllm_batch(model, prompts, *, seed=2718, max_new_tokens=2048, return_rng=False,
-                   max_blocks=None, threshold=0.9):
+                   max_blocks=None, threshold=0.9, mask_id=None, eos_id=None,
+                   block_size=None, subblock_size=None, max_context=2048, sigma=None):
     """Run one true request cohort; only compatible model calls are coalesced."""
     sample = compile_native()
+    resolved_block_size = int(block_size if block_size is not None else getattr(model.config, "bd_size", 32))
+    resolved_subblock_size = int(
+        subblock_size if subblock_size is not None else getattr(model.config, "subblock_size", 8)
+    )
     device=model.get_input_embeddings().weight.device
     cuda=device.type=='cuda'
     if cuda:
@@ -121,7 +126,10 @@ def generate_sc_dllm_batch(model, prompts, *, seed=2718, max_new_tokens=2048, re
                 ids=torch.as_tensor(prompt,dtype=torch.long,device=device)[None,:]
                 coroutine=sample(model,ids,m=8,seed=seed,max_new_tokens=max_new_tokens,
                     release_threshold=threshold,fast_path=True,early_finish=False,
-                    return_rng=return_rng,max_blocks=max_blocks)
+                    return_rng=return_rng,max_blocks=max_blocks,
+                    mask_id=mask_id,eos_id=eos_id,
+                    block_size=resolved_block_size,subblock_size=resolved_subblock_size,
+                    max_context=max_context,sigma=sigma)
                 states.append(coroutine)
                 try:
                     pending[row]=next(coroutine)
@@ -203,7 +211,7 @@ def generate_sc_dllm_batch(model, prompts, *, seed=2718, max_new_tokens=2048, re
         for row,result in enumerate(results):
             latency=result['elapsed_seconds']
             result.update(condition=f'Tau{float(threshold)}',seed=seed,threshold=threshold,
-                block_size=32,subblock_size=8,prompt_tokens=len(prompts[row]),
+                block_size=resolved_block_size,subblock_size=resolved_subblock_size,prompt_tokens=len(prompts[row]),
                 generated_tokens=len(result['generated_ids']),fast_path=True,
                 elapsed_seconds=shares[row]+overhead,request_latency_seconds=latency,
                 native_batch_seconds=elapsed,actual_batch_size=len(prompts),
